@@ -1,0 +1,47 @@
+---
+description: C/C++ 错误处理须遵循项目错误码与日志约定，覆盖非 happy path
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# 错误处理约束
+
+**先看清当前模块已有风格，再改代码**——与本仓库一致时以错误码 + 日志为主（见 `otsl_errno.h`、`ZB_LOG*`），不要擅自换成另一套机制。
+
+## 总则
+
+- 错误处理**不能只写 happy path**；每个可能失败的步骤都要有对应分支。
+- **不得吞掉错误**：忽略返回值、空 `catch`、把失败当成功上报均禁止。
+- 失败路径在释放资源的同时（见 `c-resource-ownership`），记录**可定位的上下文**（设备 ID、topic、request_id、errno 等）。
+
+## 项目使用错误码时（本仓库默认）
+
+- **不要**改成 C++ 异常来“简化”C 模块。
+- **必须**检查关键函数返回值：`open`、`read`/`write`、`pthread_*`、OTSL/Zigbee/MQTT 封装、队列入队等。
+- 返回的错误码须与语义一致：优先使用已有枚举（如 `OTSL_ERR_*`），勿用笼统 `-1` 代替可区分的错误（除非接口文档仅约定 0/-1）。
+- 向上传递时：保留或映射为调用方能处理的码；需要时设置 `errno` 并在日志中打印。
+- 日志示例（与 bridge 一致）：`ZB_LOGW(TAG, "property/set post failed cloud=%s local=%s pid=%s req=%s", ...)`。
+
+```c
+int rc = otsl_property_set(dev, pid, &val);
+if (rc != OTSL_OK) {
+  ZB_LOGW(TAG, "property_set failed dev=%s pid=%s rc=%d", dev, pid, rc);
+  goto cleanup;
+}
+```
+
+- 禁止：`if (fn()) { }` 未处理失败、`(void)fn()` 掩盖关键错误、失败仍返回 `OTSL_OK`。
+
+## 项目使用 C++ 异常时（仅 C++ 模块）
+
+- 异常边界明确：何处 `throw`、何处 `catch` 并转为错误码/日志。
+- **析构函数不得抛异常**（`noexcept` / 捕获并记录）。
+- **跨 C ABI**（`extern "C"`、回调、`.so` 导出）：不得让异常穿出；边界处 catch 并返回错误码。
+- **线程入口**（`pthread_create`、std::thread）：顶层 catch，记录后按项目约定结束线程，不让异常逃逸进程。
+
+## 审查清单
+
+1. 是否只实现了成功路径？
+2. 每个 `return`/ `goto cleanup` 前，失败原因是否可追溯？
+3. 错误码/返回值是否与 Doxygen `@return` 一致？
+4. 多线程/回调里失败是否安全（锁、队列、不重复上报成功）？

@@ -1,0 +1,71 @@
+---
+description: C/C++ 指针、数组、字符串边界与禁止不安全 API
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# 指针与数组安全
+
+## 禁止引入的问题
+
+- 空指针解引用
+- 越界访问（数组、buffer、栈/堆）
+- use-after-free、double free
+- buffer overflow
+- 未初始化读取
+- 野指针（释放后未置 `NULL`、未初始化指针参与运算）
+- 错误的 `sizeof`（对指针而非数组元素、`sizeof` 当长度）
+- 错误的字符串结束符（未保证 `\0`、把非 C 字符串当以 `\0` 结尾）
+
+## 长度必须显式
+
+处理数组、buffer、字符串时**始终**携带或推导可用长度（`sizeof(buf)`、`cap`、`n`、`strlen` 上限），再访问或拷贝：
+
+```c
+/* ✅ 本项目常用模式 */
+snprintf(dst, sizeof(dst), "%s", src);
+
+/* ✅ memcpy 前边界已证明 */
+if (n > cap)
+  return -1;
+memcpy(dst, src, n);
+dst[n] = '\0'; /* 若 dst 作 C 字符串使用 */
+```
+
+索引前检查：`i < count`、`off + len <= cap`。外部输入的长度不可信，须校验后再用。
+
+## 禁止的不安全 API
+
+除非**已有项目约束且可证明安全**（注释说明上限来源），否则禁止：
+
+| 禁止 | 原因 |
+|------|------|
+| `strcpy` / `strcat` | 无边界 |
+| `sprintf` | 无边界 |
+| `gets` | 无边界 |
+| 不受控的 `memcpy` | 未验证 `n` 与目标容量 |
+
+## 优先替代
+
+| 场景 | 优先 |
+|------|------|
+| 格式化写入固定缓冲 | `snprintf(buf, sizeof(buf), ...)` |
+| 定长拷贝字符串 | `snprintf` 或带容量参数的封装；若用 `strncpy`，**必须**自行保证 `buf[cap-1]='\0'` 且不依赖填充 `\0` 的行为 |
+| 二进制拷贝 | 先 `if (n > dst_cap) return error`，再 `memcpy` |
+| 读入外部数据 | 限制最大长度 + 校验 + 显式终止符 |
+
+`strncpy` 易漏 `\0`、产生非终止字符串——能不用则不用；必须用则拷贝后立即 `dst[cap - 1] = '\0'` 并视情况按实际长度截断。
+
+## 指针使用习惯
+
+- 解引用前：`if (!p) return ...;`
+- `free` 后：`p = NULL;`（降低野指针与 double free 风险）
+- `sizeof`：数组用 `sizeof(arr)/sizeof(arr[0])` 或命名常量；**不要**对函数参数里的“数组”用 `sizeof` 当元素个数
+- 不把 `char *` 当已知长度 buffer，除非同时传入 `size_t cap`
+
+## 审查清单（每处读写）
+
+1. 指针是否可能为 `NULL`？
+2. 下标/偏移 + 长度是否 ≤ 容量？
+3. 源/目标是否在有效生命周期内？
+4. C 字符串是否保证 `\0` 且在容量内？

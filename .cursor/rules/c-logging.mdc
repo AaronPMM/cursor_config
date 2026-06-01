@@ -1,0 +1,55 @@
+---
+description: 日志须用项目既有系统、级别合理、含上下文、禁敏感信息与热路径刷屏
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# 日志约束
+
+新增日志**必须**使用当前模块已有的日志系统；改代码前先看清邻近文件的 `TAG` 与宏风格。
+
+| 模块 | 用法 |
+|------|------|
+| `zigbeeModel` / `bridge` | `ZB_LOGD` / `ZB_LOGI` / `ZB_LOGW` / `ZB_LOGE`（`zb_log.h`） |
+| `otsl_runtime` | `otsl_log_write` / `OTSL_LOG_*`（`otsl_log.h`） |
+| `mqtt` | `dzlog_info` / `dzlog_warn` / `dzlog_error`（zlog，见 `mqtt_log.c`） |
+
+## 必须做到
+
+- **级别合理**：正常流程 `INFO`；可恢复异常 `WARN`；失败/不变量破坏 `ERROR`；逐包跟踪 `DEBUG` 且可关。
+- **可定位上下文**：`device_id`、`ieee`、`topic`、`serial`、`errno`、`rc` 等（与 `c-error-handling` 一致）。
+- **不泄露敏感信息**：密码、token、完整证书私钥、未脱敏密钥；payload 仅 DEBUG 且避免全量 secrets。
+- **热路径克制**：ZCL 每包、队列每次唤醒禁止 `INFO` 刷屏（见 `c-performance-hot-path`）。
+
+## 禁止
+
+- 临时调试输出留在提交里：`printf("debug here\n")`、`fprintf(stderr, ...)`（**init 失败**等极少数 bootstrap 除外）、`std::cout`。
+- 引入第二套日志库或自建 `my_log()`，除非全模块迁移且已评审。
+- 无 `TAG` 的裸 `printf` 混入 `ZB_LOG*` 文件。
+
+CLI 工具（如 `zigbeeModel` 独立 `main`、测试 `main`）若项目已用 `printf` 做交互，可保持该风格，**库与网关进程路径仍用宏**。
+
+## 示例
+
+```c
+// ❌ BAD
+printf("got zcl len=%d\n", len);
+
+// ✅ GOOD
+ZB_LOGD(TAG, "zcl rx ep=%u cluster=0x%04x len=%zu", ep, cluster, len);
+
+// ❌ BAD：高频 INFO + 全量 MQTT payload（含 token）
+dzlog_info("mqtt rx: %s", payload);
+
+// ✅ GOOD：ERROR 带 topic；payload 仅 DEBUG 且截断
+dzlog_error("mqtt handler failed topic=%s rc=%d", topic, rc);
+#if 0 /* OTSL_DEBUG_MQTT */
+dzlog_debug("mqtt rx snippet=%.128s", payload);
+#endif
+```
+
+## 改动前自检
+
+1. 是否用了**本文件/模块已有**宏？  
+2. 失败路径是否已有 **ERROR + 上下文**？  
+3. 是否可能在 **epoll/report 回调** 上每秒打多条 INFO？

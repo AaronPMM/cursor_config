@@ -1,0 +1,59 @@
+---
+description: 分层架构约束——禁止反向依赖、循环依赖与 God Object
+alwaysApply: false
+---
+
+# 架构分层约束
+
+## 依赖方向（自上而下）
+
+低层不得依赖高层。允许：**上层 → 下层**；禁止：**下层 → 上层**。
+
+| 层级 | 职责 | 本仓库示例 |
+|------|------|------------|
+| platform / OS abstraction | HAL、网络、系统封装 | `zigbeeModel/src/hal/`、`mqtt/.../platform/`、`third_party/.../platform/posix/` |
+| core | 领域核心、无业务编排 | `otsl_runtime/`、`zigbeeModel/src/engine/` |
+| utils | 无状态、可复用小工具 | `bridge/zcl_util.c` |
+| business logic | 业务规则与流程 | `localDeviceManager/`、`mqtt/src/mqtt_biz.c` |
+| interface | 对外 API、协议边界 | `otsl_runtime/inc/otsl_api.h`、`mqtt/inc/mqtt_api.h` |
+| adapter | 跨模块胶水、协议/模型转换 | `bridge/zb_otsl_bridge.c`、`bridge/bridge_mqtt_glue.c` |
+| application | 启动、组装、生命周期 | `bridge/gateway_main.c` |
+
+新增模块必须**职责单一、边界清晰**，并归入上表之一；不确定时先定层级再写代码。
+
+## 禁止项
+
+- **反向依赖**：例如 `otsl_runtime` 引用 `bridge/`、`zigbeeModel` 引用 `mqtt_biz`。
+- **循环依赖**：A→B→C→A；用 interface 头文件 + 回调/注入打破环。
+- **全局状态**：避免 `extern` 可变全局、单例式“随处可写”模块；配置与运行时状态由 owner 持有，经明确 API 传递。
+- **God Object**：不要新增“万能工具类”“全局管理器”或包揽多层的 mega-module。
+
+## 正确做法
+
+- 下层通过 **回调注册**（如 `otsl_zcl_tx_cb`、`bridge_set_report_cb`）被上层驱动，而不是 `#include` 上层头文件。
+- 跨层通信优先：**窄接口头文件 + 函数指针/队列**，避免把 application 逻辑塞进 core。
+- 需要共享类型时，放在 **interface 或 utils**，不要让 core 依赖 adapter。
+
+```c
+// ❌ BAD：core 依赖 adapter
+#include "bridge_mqtt_glue.h"
+void otsl_property_set(...) { glue_forward(...); }
+
+// ✅ GOOD：application 注册回调，core 只调用已注入的接口
+otsl_set_report_cb(on_property_report);  /* 在 gateway_main / glue 中实现 */
+```
+
+```c
+// ❌ BAD：全局可变状态供各模块随意读写
+g_device_table_t g_devices;
+
+// ✅ GOOD：模块内 static 状态 + 显式 init/get API，所有权在单一模块
+static device_table_t s_devices;
+int device_table_register(const device_t *dev);
+```
+
+## 改动前自检
+
+1. 新 `#include` 是否违反层级（下层是否指向了更高层路径）？
+2. 是否引入了新的循环链接或隐式全局？
+3. 新文件是否只做一件事？若需同时改 protocol、映射、启动——应拆到 interface / adapter / application。

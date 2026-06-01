@@ -1,0 +1,30 @@
+---
+description: C/C++ functions, methods, and classes must use Doxygen comments
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# C/C++ 注释规范
+
+- 所有函数、方法、类都使用 Doxygen 风格注释。
+- C/C++ 使用 `/** ... */` 块注释，语言与代码文件语言一致。
+- 注释应说明用途、关键参数、返回值、资源所有权或调用注意事项。
+- 新增或修改公开接口时同步更新注释；避免只描述实现语句本身。
+
+```c
+/**
+ * @brief 初始化 Zigbee 串口连接
+ *
+ * 以固定参数打开串口设备，配置波特率和帧格式后返回文件描述符。
+ *
+ * @param[in]  port     串口设备路径，例如 "/dev/ttyS9"
+ * @param[in]  baudrate 波特率，本项目固定传入 115200
+ * @param[out] fd       成功时写入打开的文件描述符
+ *
+ * @return  0  成功
+ * @return -1  打开失败，errno 已设置
+ *
+ * @note 调用方负责在不再使用时调用 close(fd)
+ */
+int zigbee_uart_init(const char *port, int baudrate, int *fd);
+```

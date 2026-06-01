@@ -1,0 +1,67 @@
+---
+description: 多线程/并发修改前须分析共享数据、锁、死锁与生命周期
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# 并发与线程安全
+
+修改锁、回调、异步任务、eventfd/epoll 或跨线程对象前，**必须先弄清本模块线程模型**。不得在不了解模型的情况下改上述代码。
+
+## 本仓库线程模型（改 bridge/mqtt/zigbee 时对照）
+
+| 线程/循环 | 职责 | 典型共享数据 |
+|-----------|------|----------------|
+| **引擎线程** | `zb_engine_run()` epoll；处理 ZCL、eventfd 唤醒 | 设备表、下行/上行队列 |
+| **其它线程入队** | `bridge_cmd_post()`、`bridge_on_report()` 写队列 + `eventfd` | `g_q` / `g_report_q` + mutex |
+| **MQTT/业务线程** | 云下发、属性上报（胶水层） | deviceId 映射、与 bridge 的边界 |
+
+原则：**epoll 回调内短路径**；跨线程只通过有界队列 + 唤醒，不把重逻辑塞进持锁段。
+
+## 修改前必须分析
+
+- **哪些数据被共享** — 全局、static、队列槽、回调 `user_data`
+- **哪些锁保护哪些数据** — 一锁一物，避免“大锁包天下”
+- **锁粒度** — 仅保护入队/出队与表项读写，不包 I/O 与 VM
+- **锁顺序** — 若需多锁，全项目固定顺序并注释；禁止随意调整
+- **死锁** — 回调内再抢锁、循环等待
+- **数据竞争** — 无锁读写的字段是否单生产者单消费者
+- **ABA** — 无锁结构、内存回收时机
+- **回调重入** — `report_cb`、ZCL 订阅、MQTT handler 是否同线程再入
+- **生命周期跨线程** — 释放前是否仍有未 drain 的队列项或 pending 回调
+
+## 禁止
+
+- **持锁调用未知回调**（`report_cb`、业务 hook、插件函数）
+- **持锁执行长耗时操作**（`zb_zcl_send`、JSON 解析、文件 I/O、`sleep`）
+- **随意改变锁顺序**
+- **把非线程安全对象暴露给多线程**（如 cJSON 文档跨线程传递指针）
+- **依赖未定义的执行顺序**（“先 MQTT 后 bridge”无同步保证时）
+
+## 推荐做法
+
+- 锁内：**拷贝小结构 / 移动队列节点**；锁外：发送、解析、回调。
+- 固定 **单写者** 或 **MPSC 有界队列**；满则明确错误码，不无限阻塞。
+- 关闭路径：`shutdown` 先停新入队 → drain → 再释放（与 `c-resource-ownership` 一致）。
+
+```c
+// ❌ BAD：持锁调用可能阻塞或重入的业务回调
+pthread_mutex_lock(&g_report_q.lock);
+report_cb(&item);  /* 未知：可能再入 bridge 或抢同锁 */
+pthread_mutex_unlock(&g_report_q.lock);
+
+// ✅ GOOD：锁内 dequeue 到栈/局部副本，锁外回调
+bridge_report_item_t item;
+if (!report_q_pop_locked(&item)) {
+  pthread_mutex_unlock(&g_report_q.lock);
+  report_cb(&item);
+  return;
+}
+pthread_mutex_unlock(&g_report_q.lock);
+```
+
+## 改动前自检
+
+1. 新增共享状态是否有 **单一同步手段**（mutex / 队列 / 原子）？
+2. eventfd/epoll 回调是否仍 **可重入安全**、无嵌套大锁？
+3. 对象是否在 **另一线程仍使用时** 被 free？

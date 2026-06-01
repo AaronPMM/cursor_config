@@ -1,0 +1,79 @@
+---
+description: C/C++ 资源所有权与完整释放（heap、fd、锁、线程等）
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# 内存与资源管理
+
+## 所有权
+
+- 每个资源必须有**唯一、明确的 owner**（谁申请、谁释放）。
+- 跨模块传递时，在接口注释中写明所有权转移（`@note 调用方负责 close` / `@note 函数内释放，调用方不得再 free`）。
+- 禁止“谁最后用到谁释放”的隐式约定。
+
+## 必须完整释放的资源
+
+| 类型 | 示例 |
+|------|------|
+| heap memory | `malloc` / `calloc` / `strdup` |
+| file descriptor | `open`、`fopen` 对应的 fd |
+| socket | `socket`、`accept` |
+| mutex | `pthread_mutex_init`、自定义锁 |
+| thread | `pthread_create` |
+| timer | `timer_create`、项目内定时器句柄 |
+| handle | 库/驱动返回的不透明句柄 |
+| buffer | 注册的 DMA/共享缓冲、池内块 |
+| device resource | 串口、GPIO、设备节点 |
+| third-party object | cJSON、MQTT client、ORM 连接等 |
+
+## 每个申请点的检查清单
+
+对每一处资源申请，确认以下路径均已释放或转移所有权：
+
+1. **成功路径** — 正常返回前是否 cleanup
+2. **失败路径** — 部分初始化失败时是否 rollback
+3. **提前 return** — 所有出口是否经过同一套释放逻辑
+4. **错误跳转** — `goto` / `longjmp` 目标是否统一释放
+5. **多线程** — 是否存在 double-free、use-after-free、与另一线程的竞争释放
+
+## C 代码：优先 `goto cleanup`
+
+复杂函数（多个资源、多步初始化）使用单一 cleanup 标签，避免分支遗漏：
+
+```c
+int example_open(const char *path, int *out_fd)
+{
+  int fd = -1;
+  char *buf = NULL;
+  int ret = -1;
+
+  fd = open(path, O_RDWR);
+  if (fd < 0)
+    goto cleanup;
+
+  buf = malloc(4096);
+  if (!buf)
+    goto cleanup;
+
+  /* ... 成功逻辑 ... */
+  *out_fd = fd;
+  fd = -1; /* 所有权转移给调用方 */
+  ret = 0;
+
+cleanup:
+  if (fd >= 0)
+    close(fd);
+  free(buf);
+  return ret;
+}
+```
+
+- cleanup 块内按**申请的逆序**释放。
+- 所有权已转移给调用方的资源，在 cleanup 前置为“无效”值（如 `fd = -1`），避免重复释放。
+
+## 禁止
+
+- 失败分支 `return` 前遗漏已申请资源。
+- 无文档的“调用方可能已释放”猜测。
+- 在不确定是否仍被其他线程使用时 `free` / `close`。

@@ -1,0 +1,70 @@
+---
+description: 热路径性能约束——禁止在循环/收发/高频回调中引入明显额外开销
+globs: **/*.{c,h,cc,cpp,cxx,hpp,hxx}
+alwaysApply: false
+---
+
+# 性能约束（热路径）
+
+性能敏感代码中，**禁止引入可预见的明显额外开销**。优化以**可读性与正确性**为前提；无 profiling / 实测证据时不做“感觉更快”的微优化。
+
+## 修改前须谨慎的路径
+
+| 类别 | 本仓库示例 |
+|------|------------|
+| 主循环 | `zb_engine_run()`（epoll）、`gateway_main` 组装线程 |
+| 网络收发 | `mqtt_dispatch` / `mqtt_handler`、`hal_ember` 收发 |
+| 实时 / 高频回调 | `zb_subscribe` 事件、`bridge` 上行 report、`otsl_zb_zcl_rx` |
+| 编解码 | `codec_vm`、`zcl_util` 规整、MQTT payload 解析 |
+| 内存密集 | 每帧/每属性 `malloc`、`yyjson` 反复 parse |
+| 锁竞争 | 桥接队列、跨线程共享表的全局 mutex |
+
+（渲染、音视频等若后续引入，同样适用本表。）
+
+## 热路径禁止
+
+- 频繁 **heap 分配**（`malloc`/`strdup`/反复 `cJSON`/`yyjson` 新建文档）
+- 频繁 **字符串拼接/格式化**（`snprintf` 链、`asprintf`、日志拼大包）
+- **低效容器**（热路径线性扫描大表、无界 `realloc` 增长）
+- **阻塞 I/O**（同步 `read`/`write`、文件、未设超时的网络、`sleep`）
+- **大量日志**（`INFO` 级逐包打印、循环内 `ZB_LOG`/`MQTT_LOG`）
+- **过粗锁**（持锁跨 I/O 或 VM 执行；可改用无锁队列 + 短临界区）
+- **复杂动态分发**（热路径 `dlsym`、深层虚表/函数指针链无必要时）
+
+## 推荐做法
+
+- **预分配 / 池化**：队列节点、解析缓冲在 init 时固定；复用 `static thread_local` 或环形缓冲（注意线程模型）。
+- **零拷贝或借址**：MQTT/ZCL 解析尽量引用 payload 切片，少 `memcpy` 大块。
+- **日志降级**：热路径仅 `DEBUG` 且可编译开关；错误路径再带上下文。
+- **工作下沉**：重逻辑放到队列消费者或低频线程，epoll 回调里只做入队与唤醒。
+
+```c
+// ❌ BAD：每个 ZCL 上报都 malloc + 全量 JSON 日志
+char *j = yyjson_mut_write(doc, 0, NULL);
+ZB_LOGI("report %s", j);
+free(j);
+
+// ✅ GOOD：栈上小缓冲或复用静态 buf；失败才 ERROR；DEBUG 宏包裹
+#if OTSL_DEBUG_RX
+  ZB_LOGD("ep=%u cluster=0x%04x len=%zu", ep, cluster, len);
+#endif
+```
+
+```c
+// ❌ BAD：持锁调用可能阻塞的发送
+pthread_mutex_lock(&g_tbl_lock);
+zb_zcl_send(&req);  /* 可能阻塞 */
+pthread_mutex_unlock(&g_tbl_lock);
+
+// ✅ GOOD：锁内只改表/拷贝 req，发送在锁外
+pthread_mutex_lock(&g_tbl_lock);
+zb_zcl_req_t req = build_req_locked(...);
+pthread_mutex_unlock(&g_tbl_lock);
+zb_zcl_send(&req);
+```
+
+## 改动前自检
+
+1. 是否在 **epoll / report_cb / property_set** 链路上新增了分配、锁或阻塞？
+2. 日志是否可能在高频事件下刷屏并拖慢实时性？
+3. 若要“优化”，是否有 **before/after 数据**（延迟、CPU、分配次数）？
